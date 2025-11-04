@@ -2,6 +2,9 @@
 
 # Script to test GKE Artifact Registry access using service account credentials
 # Usage: ./test-registry-access.sh
+#
+# NOTE: This script uses --impersonate-service-account to test permissions
+# without changing your active gcloud account.
 
 set -e  # Exit on error
 
@@ -28,13 +31,18 @@ if [ ! -f "$SERVICE_ACCOUNT_KEY" ]; then
     exit 1
 fi
 
-# Step 1: Authenticate with the service account
-echo -e "\n${YELLOW}Step 1: Authenticating with service account...${NC}"
-gcloud auth activate-service-account --key-file="$SERVICE_ACCOUNT_KEY"
-echo -e "${GREEN}✓ Authentication successful${NC}"
+# Extract service account email from the key file
+SERVICE_ACCOUNT_EMAIL=$(cat "$SERVICE_ACCOUNT_KEY" | grep -o '"client_email": "[^"]*' | cut -d'"' -f4)
 
-# Step 2: Set the project
-echo -e "\n${YELLOW}Step 2: Setting project to $PROJECT_ID...${NC}"
+# Step 1: Show current active account (won't be changed)
+echo -e "\n${YELLOW}Step 1: Current active account...${NC}"
+CURRENT_ACCOUNT=$(gcloud config get-value account 2>/dev/null)
+echo -e "${BLUE}Active account: $CURRENT_ACCOUNT${NC}"
+echo -e "${BLUE}Testing with service account: $SERVICE_ACCOUNT_EMAIL${NC}"
+echo -e "${GREEN}✓ Your active account will NOT be changed${NC}"
+
+# Step 2: Set the project (this is safe and doesn't change auth)
+echo -e "\n${YELLOW}Step 2: Ensuring project is set to $PROJECT_ID...${NC}"
 gcloud config set project "$PROJECT_ID"
 echo -e "${GREEN}✓ Project set${NC}"
 
@@ -44,13 +52,13 @@ echo -e "${BLUE}Searching across common locations...${NC}\n"
 
 for location in "${REGISTRY_LOCATIONS[@]}"; do
     echo -e "${BLUE}Checking location: $location${NC}"
-    gcloud artifacts repositories list --location="$location" 2>/dev/null || echo -e "${YELLOW}  No repositories found or no access in $location${NC}"
+    gcloud artifacts repositories list --location="$location" --impersonate-service-account="$SERVICE_ACCOUNT_EMAIL" 2>/dev/null || echo -e "${YELLOW}  No repositories found or no access in $location${NC}"
     echo ""
 done
 
 # Step 4: List all repositories in the project (all locations)
 echo -e "\n${YELLOW}Step 4: Listing ALL repositories in project...${NC}"
-gcloud artifacts repositories list --project="$PROJECT_ID" 2>/dev/null || echo -e "${YELLOW}No repositories found or insufficient permissions${NC}"
+gcloud artifacts repositories list --project="$PROJECT_ID" --impersonate-service-account="$SERVICE_ACCOUNT_EMAIL" 2>/dev/null || echo -e "${YELLOW}No repositories found or insufficient permissions${NC}"
 
 # Step 5: Try to list images in the known repository
 echo -e "\n${YELLOW}Step 5: Attempting to list images in known repository...${NC}"
@@ -58,7 +66,7 @@ for location in "${REGISTRY_LOCATIONS[@]}"; do
     echo -e "${BLUE}Checking $location-docker.pkg.dev/$PROJECT_ID/$REPOSITORY${NC}"
     
     # Try to list images
-    IMAGES=$(gcloud artifacts docker images list "$location-docker.pkg.dev/$PROJECT_ID/$REPOSITORY" 2>/dev/null || echo "")
+    IMAGES=$(gcloud artifacts docker images list "$location-docker.pkg.dev/$PROJECT_ID/$REPOSITORY" --impersonate-service-account="$SERVICE_ACCOUNT_EMAIL" 2>/dev/null || echo "")
     
     if [ -n "$IMAGES" ]; then
         echo -e "${GREEN}✓ Found images:${NC}"
@@ -69,6 +77,7 @@ for location in "${REGISTRY_LOCATIONS[@]}"; do
         echo -e "${BLUE}Getting detailed image information...${NC}"
         gcloud artifacts docker images list "$location-docker.pkg.dev/$PROJECT_ID/$REPOSITORY" \
             --include-tags \
+            --impersonate-service-account="$SERVICE_ACCOUNT_EMAIL" \
             --format="table(package,version,CREATE_TIME,UPDATE_TIME)" 2>/dev/null || true
         echo ""
     else
@@ -77,13 +86,13 @@ for location in "${REGISTRY_LOCATIONS[@]}"; do
     echo ""
 done
 
-# Step 6: Try Docker authentication
-echo -e "\n${YELLOW}Step 6: Testing Docker authentication...${NC}"
-for location in "${REGISTRY_LOCATIONS[@]}"; do
-    echo -e "${BLUE}Configuring Docker for $location-docker.pkg.dev...${NC}"
-    gcloud auth configure-docker "$location-docker.pkg.dev" --quiet 2>/dev/null || true
-done
-echo -e "${GREEN}✓ Docker authentication configured${NC}"
+# Step 6: Test Docker authentication with service account key
+echo -e "\n${YELLOW}Step 6: Testing Docker authentication with service account...${NC}"
+echo -e "${BLUE}Using service account key for Docker authentication...${NC}"
+# Use the service account key directly with docker login
+cat "$SERVICE_ACCOUNT_KEY" | docker login -u _json_key --password-stdin https://europe-north1-docker.pkg.dev 2>/dev/null && \
+    echo -e "${GREEN}✓ Docker authentication successful${NC}" || \
+    echo -e "${YELLOW}⚠ Docker authentication failed${NC}"
 
 # Step 7: Test pulling a specific image (if known)
 echo -e "\n${YELLOW}Step 7: Testing image pull access...${NC}"
@@ -100,13 +109,12 @@ docker manifest inspect "$KNOWN_IMAGE" 2>/dev/null && echo -e "${GREEN}✓ Succe
 echo -e "\n${YELLOW}Step 8: Listing all image tags...${NC}"
 for location in "${REGISTRY_LOCATIONS[@]}"; do
     echo -e "${BLUE}Checking tags in $location...${NC}"
-    gcloud artifacts docker tags list "$location-docker.pkg.dev/$PROJECT_ID/$REPOSITORY/slav-apa-test-node" 2>/dev/null || echo -e "${YELLOW}  No tags found or no access${NC}"
+    gcloud artifacts docker tags list "$location-docker.pkg.dev/$PROJECT_ID/$REPOSITORY/slav-apa-test-node" --impersonate-service-account="$SERVICE_ACCOUNT_EMAIL" 2>/dev/null || echo -e "${YELLOW}  No tags found or no access${NC}"
     echo ""
 done
 
 # Step 9: Check IAM permissions
 echo -e "\n${YELLOW}Step 9: Checking IAM permissions...${NC}"
-SERVICE_ACCOUNT_EMAIL=$(cat "$SERVICE_ACCOUNT_KEY" | grep -o '"client_email": "[^"]*' | cut -d'"' -f4)
 echo -e "${BLUE}Service Account: $SERVICE_ACCOUNT_EMAIL${NC}"
 
 echo -e "\n${BLUE}Checking project-level IAM policy...${NC}"
@@ -118,4 +126,15 @@ gcloud projects get-iam-policy "$PROJECT_ID" \
 echo -e "\n${GREEN}========================================${NC}"
 echo -e "${GREEN}Test Complete!${NC}"
 echo -e "${GREEN}========================================${NC}"
+
+# Verify active account wasn't changed
+echo -e "\n${YELLOW}Verifying active account...${NC}"
+FINAL_ACCOUNT=$(gcloud config get-value account 2>/dev/null)
+if [ "$CURRENT_ACCOUNT" = "$FINAL_ACCOUNT" ]; then
+    echo -e "${GREEN}✓ Active account unchanged: $FINAL_ACCOUNT${NC}"
+else
+    echo -e "${RED}⚠ WARNING: Active account changed from $CURRENT_ACCOUNT to $FINAL_ACCOUNT${NC}"
+    echo -e "${YELLOW}To restore your original account, run:${NC}"
+    echo -e "${BLUE}  gcloud config set account $CURRENT_ACCOUNT${NC}"
+fi
 
